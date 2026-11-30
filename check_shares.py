@@ -3,7 +3,6 @@
 Kiểm tra từng tài khoản đã share bài gốc lên tường cá nhân công khai chưa.
 
 Input CSV (UTF-8) có 3 cột: name, profile_url, share_url
-Chạy:  python check_shares.py --target "<link bài gốc>" --input input.csv --output ket_qua.csv
 """
 import argparse, csv, json, os, re, sys, time
 from collections import Counter
