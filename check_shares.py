@@ -3,6 +3,7 @@
 Kiểm tra từng tài khoản đã share bài gốc lên tường cá nhân công khai chưa.
 
 Input CSV (UTF-8) có 3 cột: name, profile_url, share_url
+
 """
 import argparse, csv, json, os, re, sys, time
 from collections import Counter
@@ -220,7 +221,7 @@ def check_one(name, profile_url, share_url, target_ids, debug_dir=None, idx=0):
                    note="bị đẩy sang login/checkpoint: bài không công khai hoặc bị chặn bot")
         return res
     if any(m in low for m in UNAVAILABLE) or status == 404:
-        res.update(public="KHÔNG", verdict="KHÔNG CÔNG KHAI / ĐÃ XÓA",
+        res.update(public="KHÔNG", verdict="TẠCH: ko công khai / đã xóa",
                    note="Facebook báo nội dung không khả dụng với người lạ")
         return res
 
@@ -266,10 +267,10 @@ def check_one(name, profile_url, share_url, target_ids, debug_dir=None, idx=0):
     if res["public"] == "CÓ" and ok_owner and res["is_share_of_target"] == "CÓ":
         res["verdict"] = "ĐẠT"
     elif not ok_owner:
-        res["verdict"] = "KHÔNG ĐẠT: sai chủ bài" if res["owner_match"].startswith("SAI") \
+        res["verdict"] = "TẠCH: sai chủ bài" if res["owner_match"].startswith("SAI") \
             else "CẦN KIỂM TRA TAY"
     elif res["is_share_of_target"] == "KHÔNG":
-        res["verdict"] = "KHÔNG ĐẠT: không phải share bài gốc"
+        res["verdict"] = "TẠCH: ko phải share bài gốc"
     else:
         res["verdict"] = "CẦN KIỂM TRA TAY"
     return res
