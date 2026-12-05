@@ -3,7 +3,7 @@
 Kiểm tra từng tài khoản đã share bài gốc lên tường cá nhân công khai chưa.
 
 Input CSV (UTF-8) có 3 cột: name, profile_url, share_url
-
+Chạy:  python check_shares.py --target "<link bài gốc>" --input input.csv --output ket_qua.csv
 """
 import argparse, csv, json, os, re, sys, time
 from collections import Counter
@@ -28,23 +28,43 @@ UNAVAILABLE = ["this content isn't available", "this content isn’t available",
 
 # ---------- tiện ích ----------
 USE_BROWSER = False
+HEADED = False
+NAV_TIMEOUT_MS = 60000
 _pw = {}
 
 
 def fetch_browser(url):
-    """Mở trang bằng Chromium thật (không đăng nhập), trả về HTML sau khi JS chạy."""
-    from playwright.sync_api import sync_playwright
+    """Mở trang bằng Chromium thật (không đăng nhập), trả về HTML sau khi JS chạy.
+    Không ném lỗi khi trang tải chậm: vẫn lấy phần HTML đã có."""
+    from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
     if "p" not in _pw:
         _pw["p"] = sync_playwright().start()
-        _pw["b"] = _pw["p"].chromium.launch(headless=True)
+        _pw["b"] = _pw["p"].chromium.launch(headless=not HEADED)
     ctx = _pw["b"].new_context(user_agent=HEADERS["User-Agent"], locale="en-US")
     page = ctx.new_page()
+    status = 0
     try:
-        resp = page.goto(url, wait_until="domcontentloaded", timeout=45000)
+        try:
+            # "commit" = chỉ cần server bắt đầu trả dữ liệu, không đợi tải xong toàn bộ
+            resp = page.goto(url, wait_until="commit", timeout=NAV_TIMEOUT_MS)
+            status = resp.status if resp else 0
+        except PWTimeout:
+            print(f"  (timeout khi mở {url}, vẫn thử lấy phần đã tải)")
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=30000)
+        except PWTimeout:
+            pass
         page.wait_for_timeout(4000)
-        return page.url, (resp.status if resp else 0), page.content()
+        return page.url, status, page.content()
     finally:
         ctx.close()
+
+
+def close_browser():
+    if "b" in _pw:
+        _pw["b"].close()
+        _pw["p"].stop()
+        _pw.clear()
 
 
 def fetch(url):
@@ -145,7 +165,11 @@ def raw_ids(html):
 
 
 def get_target_ids(target_url, manual_ids=(), save_to="target_debug.html"):
-    final_url, status, html = fetch(target_url)
+    try:
+        final_url, status, html = fetch(target_url)
+    except Exception as e:
+        print(f"!! Không tải được bài gốc: {str(e)[:200]}")
+        final_url, status, html = target_url, 0, ""
     with open(save_to, "w", encoding="utf-8") as f:
         f.write(html)
     blobs = load_blobs(html)
@@ -201,14 +225,15 @@ def owner_info(final_url, blobs, html):
     return from_url, from_json, names, title
 
 
-def check_one(name, profile_url, share_url, target_ids, debug_dir=None, idx=0):
+def check_one(name, profile_url, share_url, target_ids, debug_dir=None, idx=0, id_map=None):
     res = {"name": name, "profile_url": profile_url, "share_url": share_url,
            "final_url": "", "public": "", "owner_match": "", "is_share_of_target": "",
+           "matched_target": "",
            "verdict": "", "note": ""}
     try:
         final_url, status, html = fetch(share_url)
-    except requests.RequestException as e:
-        res.update(verdict="LỖI MẠNG", note=str(e))
+    except Exception as e:
+        res.update(verdict="LỖI MẠNG", note=str(e)[:200])
         return res
     res["final_url"] = final_url
     if debug_dir:
@@ -221,7 +246,7 @@ def check_one(name, profile_url, share_url, target_ids, debug_dir=None, idx=0):
                    note="bị đẩy sang login/checkpoint: bài không công khai hoặc bị chặn bot")
         return res
     if any(m in low for m in UNAVAILABLE) or status == 404:
-        res.update(public="KHÔNG", verdict="TẠCH: ko công khai / đã xóa",
+        res.update(public="KHÔNG", verdict="KHÔNG CÔNG KHAI / ĐÃ XÓA",
                    note="Facebook báo nội dung không khả dụng với người lạ")
         return res
 
@@ -253,10 +278,15 @@ def check_one(name, profile_url, share_url, target_ids, debug_dir=None, idx=0):
                 for k2, v2 in walk(v):
                     if k2 in ("url", "wwwURL") and isinstance(v2, str):
                         attached |= ids_from_url(v2)
-    if attached & target_ids:
+    hit = attached & target_ids
+    maybe = {t for t in target_ids if t in html}
+    label = lambda ids: ",".join(sorted({(id_map or {}).get(i, "?") for i in ids}))
+    if hit:
         res["is_share_of_target"] = "CÓ"
-    elif any(t in html for t in target_ids):
+        res["matched_target"] = label(hit)
+    elif maybe:
         res["is_share_of_target"] = "CÓ THỂ"
+        res["matched_target"] = label(maybe)
         res["note"] = "ID bài gốc xuất hiện trong HTML nhưng không nằm trong attached_story"
     else:
         res["is_share_of_target"] = "KHÔNG"
@@ -267,10 +297,10 @@ def check_one(name, profile_url, share_url, target_ids, debug_dir=None, idx=0):
     if res["public"] == "CÓ" and ok_owner and res["is_share_of_target"] == "CÓ":
         res["verdict"] = "ĐẠT"
     elif not ok_owner:
-        res["verdict"] = "TẠCH: sai chủ bài" if res["owner_match"].startswith("SAI") \
+        res["verdict"] = "KHÔNG ĐẠT: sai chủ bài" if res["owner_match"].startswith("SAI") \
             else "CẦN KIỂM TRA TAY"
     elif res["is_share_of_target"] == "KHÔNG":
-        res["verdict"] = "TẠCH: ko phải share bài gốc"
+        res["verdict"] = "KHÔNG ĐẠT: không phải share bài gốc"
     else:
         res["verdict"] = "CẦN KIỂM TRA TAY"
     return res
@@ -279,27 +309,55 @@ def check_one(name, profile_url, share_url, target_ids, debug_dir=None, idx=0):
 # ---------- main ----------
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--target", required=True, help="link bài gốc cần share")
+    ap.add_argument("--target", nargs="+", default=[],
+                    help="một hoặc nhiều link bài gốc; chỉ cần share đúng 1 trong số đó")
+    ap.add_argument("--target-file", default=None,
+                    help="file .txt mỗi dòng một link bài gốc (dòng bắt đầu bằng # là ghi chú)")
     ap.add_argument("--input", required=True, help="CSV: name,profile_url,share_url")
     ap.add_argument("--output", default="ket_qua.csv")
     ap.add_argument("--delay", type=float, default=4.0, help="giây nghỉ giữa các request")
     ap.add_argument("--debug-dir", default=None, help="thư mục lưu HTML để soi tay")
     ap.add_argument("--browser", action="store_true",
                     help="dùng Chromium thật (Playwright) thay cho requests")
+    ap.add_argument("--headed", action="store_true",
+                    help="hiện cửa sổ trình duyệt (dùng để quan sát khi gặp lỗi)")
+    ap.add_argument("--timeout", type=int, default=60,
+                    help="giây tối đa chờ mỗi trang khi dùng --browser")
     ap.add_argument("--target-id", default="",
                     help="nhập tay ID bài gốc, nhiều ID cách nhau dấu phẩy (pfbid... hoặc số)")
     a = ap.parse_args()
-    global USE_BROWSER
+    global USE_BROWSER, HEADED, NAV_TIMEOUT_MS
     USE_BROWSER = a.browser
+    HEADED = a.headed
+    NAV_TIMEOUT_MS = a.timeout * 1000
 
     if a.debug_dir:
         os.makedirs(a.debug_dir, exist_ok=True)
 
-    manual = a.target_id.split(",") if a.target_id else []
-    target_ids, tfinal = get_target_ids(a.target, manual)
+    manual = [m.strip() for m in a.target_id.split(",") if m.strip()] if a.target_id else []
+    targets = list(a.target)
+    if a.target_file:
+        with open(a.target_file, encoding="utf-8-sig") as f:
+            targets += [l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")]
+    if not targets and not manual:
+        sys.exit("Cần ít nhất một --target, --target-file hoặc --target-id.")
+
+    id_map = {}   # ID bài gốc -> nhãn target (T1, T2, ... hoặc "manual")
+    for n, t in enumerate(targets, 1):
+        print(f"\n=== TARGET T{n}/{len(targets)}: {t}")
+        ids, _ = get_target_ids(t, [], save_to=f"target_debug_{n}.html")
+        if not ids:
+            print(f"!! T{n}: không lấy được ID (xem target_debug_{n}.html hoặc dùng --target-id)")
+        for i in ids:
+            id_map.setdefault(i, f"T{n}")
+    for m in manual:
+        if len(m) >= 8:
+            id_map.setdefault(m, "manual")
+    target_ids = set(id_map)
     if not target_ids:
-        sys.exit("Không lấy được ID bài gốc. Xem phần CHẨN ĐOÁN ở trên, mở target_debug.html, "
+        sys.exit("Không lấy được ID bài gốc nào. Xem phần CHẨN ĐOÁN ở trên, "
                  "hoặc chạy lại với --browser / --target-id.")
+    print(f"\nTổng số ID bài gốc: {len(target_ids)} (từ {len(targets)} target)")
 
     with open(a.input, newline="", encoding="utf-8-sig") as f:
         rows = list(csv.DictReader(f))
@@ -307,19 +365,21 @@ def main():
     results = []
     for i, row in enumerate(rows, 1):
         r = check_one(row["name"], row["profile_url"], row["share_url"],
-                      target_ids, a.debug_dir, i)
+                      target_ids, a.debug_dir, i, id_map)
         print(f"[{i}/{len(rows)}] {r['name']}: {r['verdict']} "
               f"(public={r['public']}, chủ bài={r['owner_match']}, share={r['is_share_of_target']})")
         results.append(r)
         time.sleep(a.delay)
 
     cols = ["name", "profile_url", "share_url", "final_url", "public",
-            "owner_match", "is_share_of_target", "verdict", "note"]
+            "owner_match", "is_share_of_target", "matched_target", "verdict", "note"]
     with open(a.output, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
         w.writerows(results)
     print(f"Đã ghi {a.output}")
+    if USE_BROWSER:
+        close_browser()
 
 
 if __name__ == "__main__":
