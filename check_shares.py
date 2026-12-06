@@ -7,7 +7,7 @@ Chạy:  python check_shares.py --target "<link bài gốc>" --input input.csv -
 """
 import argparse, csv, json, os, re, sys, time
 from collections import Counter
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -22,6 +22,7 @@ ID_KEYS = {"post_id", "story_fbid", "top_level_post_id", "legacy_story_hideable_
 OWNER_KEYS = {"actors", "owner", "author", "owning_profile"}
 RESERVED = {"share", "posts", "permalink.php", "story.php", "profile.php", "groups", "photo",
             "photo.php", "watch", "reel", "reels", "videos", "login", "people", "pages", "l.php"}
+RESERVED |= {"login.php", "checkpoint", "recover", "help", "policies", "privacy"}
 UNAVAILABLE = ["this content isn't available", "this content isn’t available",
                "nội dung này hiện không hiển thị", "bạn hiện không xem được nội dung này"]
 
@@ -30,10 +31,11 @@ UNAVAILABLE = ["this content isn't available", "this content isn’t available",
 USE_BROWSER = False
 HEADED = False
 NAV_TIMEOUT_MS = 60000
+SCAN_SCROLLS = 3
 _pw = {}
 
 
-def fetch_browser(url):
+def fetch_browser(url, scrolls=0):
     """Mở trang bằng Chromium thật (không đăng nhập), trả về HTML sau khi JS chạy.
     Không ném lỗi khi trang tải chậm: vẫn lấy phần HTML đã có."""
     from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
@@ -55,6 +57,12 @@ def fetch_browser(url):
         except PWTimeout:
             pass
         page.wait_for_timeout(4000)
+        for _ in range(scrolls):          # cuộn để trang nạp thêm bài trên tường (khi quét tường)
+            try:
+                page.mouse.wheel(0, 2500)
+            except Exception:
+                break
+            page.wait_for_timeout(1500)
         return page.url, status, page.content()
     finally:
         ctx.close()
@@ -67,10 +75,10 @@ def close_browser():
         _pw.clear()
 
 
-def fetch(url):
+def fetch(url, scrolls=0):
     """Mỗi lần gọi là một request không cookie = góc nhìn của người lạ."""
     if USE_BROWSER:
-        return fetch_browser(url)
+        return fetch_browser(url, scrolls)
     r = requests.get(url, headers=HEADERS, allow_redirects=True, timeout=30)
     return r.url, r.status_code, r.text
 
@@ -130,20 +138,61 @@ def norm(s):
 
 
 # ---------- bước 1: nhận diện tài khoản ----------
+def split_profile_url(url):
+    """Tách link tài khoản thành (link sạch, [link share lồng bên trong]).
+    Vd: facebook.com/abc.123?rdid=XX&share_url=https%3A%2F%2F...%2Fshare%2FYY%2F#
+        -> ("https://www.facebook.com/abc.123", ["https://www.facebook.com/share/YY/"])
+    Chỉ giữ lại tham số `id` (dạng profile.php?id=...), bỏ các tham số theo dõi và fragment."""
+    url = url.strip()
+    p = urlparse(url)
+    if not p.netloc:
+        return url, []
+    qs = parse_qs(p.query)
+    inner = [v for v in qs.get("share_url", []) if v.lower().startswith("http")]
+    keep = {"id": qs["id"][0]} if "id" in qs else {}
+    clean = urlunparse((p.scheme or "https", p.netloc, p.path, "", urlencode(keep), ""))
+    return clean, inner
+
+
+def canon(i):
+    """Chuẩn hóa định danh để so sánh: ID số giữ nguyên; username bỏ dấu chấm
+    (Facebook coi 'a.b.c' và 'abc' là một)."""
+    i = (i or "").strip().lower()
+    return i if i.isdigit() else i.replace(".", "")
+
+
+def canon_set(items):
+    return {canon(i) for i in items if i}
+
+
+def _probe_profile(url):
+    """Mở một link, trả về định danh (username/ID số) lấy từ URL cuối và HTML."""
+    final_url, _, html = fetch(url)
+    ids = identity_from_url(final_url)
+    found = re.findall(r'fb://profile/(\d+)', html)
+    found += re.findall(r'"entity_id":"(\d+)"', html)
+    found += re.findall(r'"userID":"(\d+)"', html)
+    found = [x for x in found if x != "0"]
+    if found:
+        ids.add(Counter(found).most_common(1)[0][0])
+    return ids
+
+
 def resolve_profile(profile_url):
     """Trả về tập định danh (username + id số) của tài khoản."""
-    idents = identity_from_url(profile_url)
+    clean, inner = split_profile_url(profile_url)
+    idents = identity_from_url(clean) | identity_from_url(profile_url)
     try:
-        final_url, _, html = fetch(profile_url)
-        idents |= identity_from_url(final_url)
-        found = re.findall(r'fb://profile/(\d+)', html)
-        found += re.findall(r'"entity_id":"(\d+)"', html)
-        found += re.findall(r'"userID":"(\d+)"', html)
-        found = [x for x in found if x != "0"]
-        if found:
-            idents.add(Counter(found).most_common(1)[0][0])
-    except requests.RequestException:
+        idents |= _probe_profile(clean)
+    except Exception:
         pass
+    # Chưa có ID số: thử mở link share lồng trong tham số share_url để lấy thêm
+    if not any(i.isdigit() for i in idents):
+        for u in inner[:1]:
+            try:
+                idents |= _probe_profile(u)
+            except Exception:
+                pass
     return idents
 
 
@@ -225,7 +274,67 @@ def owner_info(final_url, blobs, html):
     return from_url, from_json, names, title
 
 
-def check_one(name, profile_url, share_url, target_ids, debug_dir=None, idx=0, id_map=None):
+def iter_dicts(obj):
+    if isinstance(obj, dict):
+        yield obj
+        for v in obj.values():
+            yield from iter_dicts(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from iter_dicts(v)
+
+
+def scan_profile_wall(profile_url, target_ids, idents):
+    """Mở trang cá nhân (không đăng nhập) và tìm bài đăng có attached_story chứa bài gốc.
+    Trả về (kết quả | None, lý do nếu không thấy). Không thấy KHÔNG có nghĩa là chưa share."""
+    clean, _ = split_profile_url(profile_url)
+    if not clean:
+        return None, "thiếu profile_url"
+    try:
+        final_url, _, html = fetch(clean, scrolls=SCAN_SCROLLS)
+    except Exception as e:
+        return None, f"không mở được trang cá nhân ({str(e)[:80]})"
+    if "/login" in final_url or "checkpoint" in final_url:
+        return None, "trang cá nhân bị chuyển sang login (không xem được tường)"
+    blobs = load_blobs(html)
+    if not blobs:
+        return None, "không đọc được dữ liệu tường (thử --browser)"
+    for b in blobs:
+        for node in iter_dicts(b):
+            att = node.get("attached_story")
+            if not att:
+                continue
+            ids = collect_ids(att)
+            for k2, v2 in walk(att):
+                if k2 in ("url", "wwwURL") and isinstance(v2, str):
+                    ids |= ids_from_url(v2)
+            hit = ids & target_ids
+            if not hit:
+                continue
+            # người đăng của bài này (không tính nhánh attached_story)
+            actors = set()
+            for k, v in walk(node, skip=("attached_story",)):
+                if k in OWNER_KEYS:
+                    for it in (v if isinstance(v, list) else [v]):
+                        if isinstance(it, dict) and it.get("id"):
+                            actors.add(str(it["id"]))
+            # Chỉ loại bài khi hai bên cùng là ID số mà khác nhau (trên tường của chính họ, bài của
+            # người khác chỉ xuất hiện khi được gắn thẻ). Nếu không so sánh được thì chấp nhận.
+            a_c = canon_set(actors)
+            if any(i.isdigit() for i in a_c) and any(i.isdigit() for i in idents) and not (a_c & idents):
+                continue
+            url = ""
+            for k, v in walk(node, skip=("attached_story",)):
+                if k in ("url", "wwwURL", "permalink_url") and isinstance(v, str) \
+                        and "facebook.com" in v and ("pfbid" in v or "/posts/" in v or "story_fbid" in v):
+                    url = v
+                    break
+            return {"hit": hit, "url": url}, ""
+    return None, "không thấy bài share nào của bài gốc trên tường (không có nghĩa là chưa share)"
+
+
+def check_one(name, profile_url, share_url, target_ids, debug_dir=None, idx=0, id_map=None,
+              target_owner=None, scan_profile=False):
     res = {"name": name, "profile_url": profile_url, "share_url": share_url,
            "final_url": "", "public": "", "owner_match": "", "is_share_of_target": "",
            "matched_target": "",
@@ -258,16 +367,20 @@ def check_one(name, profile_url, share_url, target_ids, debug_dir=None, idx=0, i
     res["public"] = "CÓ"
 
     # --- chủ bài có đúng là tài khoản này không ---
-    idents = resolve_profile(profile_url)
+    idents = canon_set(resolve_profile(profile_url))
     from_url, from_json, names, title = owner_info(final_url, blobs, html)
-    if idents & from_url:
+    fu, fj = canon_set(from_url), canon_set(from_json)
+    if idents & fu:
         res["owner_match"] = "ĐÚNG (theo URL)"
-    elif idents & from_json:
+    elif idents & fj:
         res["owner_match"] = "ĐÚNG (theo JSON)"
     elif norm(name) and (norm(name) in names or norm(name) in title):
         res["owner_match"] = "CHỈ KHỚP TÊN (yếu)"
     else:
         res["owner_match"] = "SAI/KHÔNG XÁC ĐỊNH"
+    if not res["owner_match"].startswith("ĐÚNG"):
+        res["owner_debug"] = (f"định danh tài khoản={sorted(idents)}; "
+                              f"chủ bài theo URL={sorted(fu)[:4]}; theo JSON={sorted(fj)[:4]}")
 
     # --- có phải share bài gốc không ---
     attached = set()
@@ -303,6 +416,27 @@ def check_one(name, profile_url, share_url, target_ids, debug_dir=None, idx=0, i
         res["verdict"] = "KHÔNG ĐẠT: không phải share bài gốc"
     else:
         res["verdict"] = "CẦN KIỂM TRA TAY"
+
+    # --- link nộp thực chất là link của chính bài gốc (không phải bài share của người tham gia) ---
+    link_is_target = bool(ids_from_url(final_url) & target_ids) or bool(
+        target_owner and (fu & target_owner) and not (idents & fu))
+    if link_is_target and not hit:
+        res.update(is_share_of_target="KHÔNG", matched_target="",
+                   verdict="KHÔNG ĐẠT: link nộp là bài gốc",
+                   note="Link nộp mở ra chính bài gốc (hoặc bài của chủ bài gốc), "
+                        "không phải bài share trên tường cá nhân")
+
+    # --- tùy chọn: tìm bài share ngay trên tường cá nhân ---
+    if scan_profile and res["verdict"] != "ĐẠT":
+        found, why = scan_profile_wall(profile_url, target_ids, idents)
+        if found:
+            res.update(public="CÓ", owner_match="ĐÚNG (tìm thấy trên tường)",
+                       is_share_of_target="CÓ", matched_target=label(found["hit"]), verdict="ĐẠT")
+            res["note"] = ("Tìm thấy bài share công khai trên tường cá nhân"
+                           + (f": {found['url']}" if found["url"] else "")
+                           + "; link đã nộp không đúng hoặc không xác nhận được")
+        else:
+            res["note"] = (res["note"] + "; " if res["note"] else "") + f"Quét tường: {why}"
     return res
 
 
@@ -319,6 +453,10 @@ def main():
     ap.add_argument("--debug-dir", default=None, help="thư mục lưu HTML để soi tay")
     ap.add_argument("--browser", action="store_true",
                     help="dùng Chromium thật (Playwright) thay cho requests")
+    ap.add_argument("--scan-profile", action="store_true",
+                    help="nếu link nộp không đạt, quét tường trang cá nhân để tìm bài share (nên dùng --browser)")
+    ap.add_argument("--scan-scrolls", type=int, default=3,
+                    help="số lần cuộn trang khi quét tường (mặc định 3)")
     ap.add_argument("--headed", action="store_true",
                     help="hiện cửa sổ trình duyệt (dùng để quan sát khi gặp lỗi)")
     ap.add_argument("--timeout", type=int, default=60,
@@ -330,6 +468,8 @@ def main():
     USE_BROWSER = a.browser
     HEADED = a.headed
     NAV_TIMEOUT_MS = a.timeout * 1000
+    global SCAN_SCROLLS
+    SCAN_SCROLLS = a.scan_scrolls
 
     if a.debug_dir:
         os.makedirs(a.debug_dir, exist_ok=True)
@@ -343,9 +483,11 @@ def main():
         sys.exit("Cần ít nhất một --target, --target-file hoặc --target-id.")
 
     id_map = {}   # ID bài gốc -> nhãn target (T1, T2, ... hoặc "manual")
+    target_owner = set()   # định danh chủ các bài gốc (nếu lấy được)
     for n, t in enumerate(targets, 1):
         print(f"\n=== TARGET T{n}/{len(targets)}: {t}")
-        ids, _ = get_target_ids(t, [], save_to=f"target_debug_{n}.html")
+        ids, tfinal = get_target_ids(t, [], save_to=f"target_debug_{n}.html")
+        target_owner |= canon_set(identity_from_url(tfinal))
         if not ids:
             print(f"!! T{n}: không lấy được ID (xem target_debug_{n}.html hoặc dùng --target-id)")
         for i in ids:
@@ -365,14 +507,14 @@ def main():
     results = []
     for i, row in enumerate(rows, 1):
         r = check_one(row["name"], row["profile_url"], row["share_url"],
-                      target_ids, a.debug_dir, i, id_map)
+                      target_ids, a.debug_dir, i, id_map, target_owner, a.scan_profile)
         print(f"[{i}/{len(rows)}] {r['name']}: {r['verdict']} "
               f"(public={r['public']}, chủ bài={r['owner_match']}, share={r['is_share_of_target']})")
         results.append(r)
         time.sleep(a.delay)
 
     cols = ["name", "profile_url", "share_url", "final_url", "public",
-            "owner_match", "is_share_of_target", "matched_target", "verdict", "note"]
+            "owner_match", "is_share_of_target", "matched_target", "verdict", "note", "owner_debug"]
     with open(a.output, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
