@@ -45,7 +45,14 @@ def to_sheet_result(res):
     raw = res.get("note", "") or ""
 
     if v == "ĐẠT":
-        return "ĐẠT", f"Công khai, đúng người đăng, share bài gốc {target}".strip()
+        base = f"Công khai, đúng người đăng, share bài gốc {target}".strip()
+        return "ĐẠT", f"{base}; {raw}" if raw else base
+
+    if v == "KHÔNG ĐẠT: link nộp là bài gốc":
+        msg = ("Link nộp là link của chính bài gốc (hoặc bài của chủ bài gốc), không phải bài share "
+               "trên tường cá nhân; cần nộp lại link bài share của chính mình")
+        i = raw.find("Quét tường")
+        return "KHÔNG ĐẠT", msg + (f"; {raw[i:]}" if i >= 0 else "")
 
     if v.startswith("KHÔNG ĐẠT"):
         problems = []
@@ -55,6 +62,8 @@ def to_sheet_result(res):
             problems.append("Share không đúng bài (không thấy bài gốc)")
         if raw:
             problems.append(raw)
+        if owner.startswith("SAI") and res.get("owner_debug"):
+            problems.append(f"[{res['owner_debug']}]")
         return "KHÔNG ĐẠT", "; ".join(problems) or v
 
     if v == "CẦN KIỂM TRA TAY":
@@ -68,6 +77,8 @@ def to_sheet_result(res):
             parts.append("ID bài gốc xuất hiện trong HTML nhưng không nằm trong attached_story")
         if raw and raw not in parts:
             parts.append(raw)
+        if owner.startswith("CHỈ KHỚP TÊN") and res.get("owner_debug"):
+            parts.append(f"[{res['owner_debug']}]")
         return "CẦN KIỂM TRA TAY", "; ".join(parts) or "Dữ liệu chưa đủ để kết luận tự động"
 
     if v.startswith("KHÔNG CÔNG KHAI"):
@@ -81,10 +92,11 @@ def to_sheet_result(res):
 
 
 def build_id_map(targets, manual):
-    id_map = {}
+    id_map, target_owner = {}, set()
     for n, t in enumerate(targets, 1):
         print(f"\n=== TARGET T{n}/{len(targets)}: {t}")
-        ids, _ = cf.get_target_ids(t, [], save_to=f"target_debug_{n}.html")
+        ids, tfinal = cf.get_target_ids(t, [], save_to=f"target_debug_{n}.html")
+        target_owner |= cf.canon_set(cf.identity_from_url(tfinal))
         if not ids:
             print(f"!! T{n}: không lấy được ID (xem target_debug_{n}.html hoặc dùng --target-id)")
         for i in ids:
@@ -92,7 +104,7 @@ def build_id_map(targets, manual):
     for m in manual:
         if len(m) >= 8:
             id_map.setdefault(m, "manual")
-    return id_map
+    return id_map, target_owner
 
 
 def main():
@@ -118,6 +130,9 @@ def main():
     # điều khiển
     ap.add_argument("--recheck", action="store_true",
                     help="kiểm tra lại cả các dòng đã có kết luận cuối cùng")
+    ap.add_argument("--scan-profile", action="store_true",
+                    help="nếu link nộp không đạt, quét tường trang cá nhân để tìm bài share (nên dùng --browser)")
+    ap.add_argument("--scan-scrolls", type=int, default=3, help="số lần cuộn khi quét tường")
     ap.add_argument("--dry-run", action="store_true", help="chạy kiểm tra nhưng không ghi vào sheet")
     ap.add_argument("--delay", type=float, default=4.0)
     ap.add_argument("--debug-dir", default=None)
@@ -132,6 +147,7 @@ def main():
         sys.exit("--to-row phải lớn hơn hoặc bằng --from-row.")
 
     cf.USE_BROWSER, cf.HEADED, cf.NAV_TIMEOUT_MS = a.browser, a.headed, a.timeout * 1000
+    cf.SCAN_SCROLLS = a.scan_scrolls
     if a.debug_dir:
         os.makedirs(a.debug_dir, exist_ok=True)
 
@@ -169,7 +185,7 @@ def main():
             targets += [l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")]
     if not targets and not manual:
         sys.exit("Cần ít nhất một --target, --target-file hoặc --target-id.")
-    id_map = build_id_map(targets, manual)
+    id_map, target_owner = build_id_map(targets, manual)
     target_ids = set(id_map)
     if not target_ids:
         sys.exit("Không lấy được ID bài gốc nào. Thử --browser hoặc --target-id.")
@@ -198,7 +214,8 @@ def main():
             verdict, note = "CẦN KIỂM TRA TAY", "Thiếu profile_url nên không đối chiếu được người đăng"
             made_request = False
         else:
-            res = cf.check_one(name, profile_url, share_url, target_ids, a.debug_dir, r_no, id_map)
+            res = cf.check_one(name, profile_url, share_url, target_ids, a.debug_dir, r_no, id_map,
+                               target_owner, a.scan_profile)
             verdict, note = to_sheet_result(res)
 
         summary[verdict] += 1
